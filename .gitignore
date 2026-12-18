@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+*.o
+*.obj
+*.exe
+cpuinfer
+test_suite
+logits.bin
+
+# Model weights & HuggingFace caches
+models/
+*.gguf
+*.safetensors
+*.bin
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
