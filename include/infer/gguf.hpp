@@ -13,7 +13,7 @@
 
 namespace infer {
 
-/// Subset of GGML tensor element types relevant to GGUF parsing and CPU inference.
+
 enum class GGMLType : std::uint32_t {
     F32 = 0,
     F16 = 1,
