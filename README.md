@@ -1,194 +1,175 @@
 # qwen3-cpu-infer
-
-A zero-dependency, from-scratch **C++20 LLM CPU inference engine** implementing the Qwen3 Transformer architecture end-to-end — from raw memory-mapped GGUF binary parsing and byte-level BPE tokenization to QK-Norm, RoPE, Grouped-Query Attention (GQA), SwiGLU, contiguous KV caching, per-operator profiling, and PyTorch KL-divergence verification.
-
-No PyTorch, ONNX Runtime, llama.cpp, or external C++ libraries are used at runtime.
-
----
-
-## Architecture
-
+ 
+A Qwen3 inference engine in C++20 that runs on the CPU. It loads a GGUF file, tokenizes a prompt and generates text. There are no runtime dependencies.
+ 
+I wrote this to understand what really happens when an LLM generates a token: where the time goes, why decode is limited by memory, and what it takes to make it faster. I started from Part 1 of Rivaan Ranawat's [Inference Engineering series](https://www.youtube.com/watch?v=ASsL_czEuLA), then wrote my own version and added the things I wanted to learn from: an mmap loader, a KV cache, a per-operator profiler, a roofline script, and a logit comparison against PyTorch.
+ 
+Right now it is correct but slow. It is scalar and single-threaded, and making it fast is the next part of the project.
+ 
+## How it fits together
+ 
+Loading and the generation loop:
+ 
 ```mermaid
 flowchart LR
-    A["model.gguf<br/>(disk)"] -->|"mmap / CreateFileMapping<br/>(zero-copy RAII)"| B["GGUFFile Parser<br/>(v2/v3 metadata & views)"]
-    B --> C["BPETokenizer<br/>(UTF-8 byte-to-Ġ + merges)"]
-    B --> D["Qwen3Model<br/>(non-owning TensorViews)"]
-    C -->|"token IDs"| E["InferenceEngine<br/>(prefill + decode loop)"]
+    A["model.gguf"] -->|"mmap"| B["GGUF parser"]
+    B --> C["Tokenizer"]
+    B --> D["Model<br/>(tensor views into the file)"]
+    P["prompt"] --> C
+    C -->|"token IDs"| E["forward_token()<br/>one token, one position"]
     D --> E
-    E <--> F["KVCache<br/>([layer][pos][kv_head][dim])"]
-    E --> G["ComputeBackend<br/>(RMSNorm, QK-Norm, RoPE,<br/>GQA, SwiGLU, MatMul)"]
-    E --> H["Sampler + Profiler<br/>(greedy / top-p, ns timing)"]
+    E <-->|"read and append K,V"| F["KV cache"]
+    E -->|"logits"| S["Sampler<br/>(greedy / top-p)"]
+    S -->|"next token"| E
+    S -->|"text"| O["output"]
 ```
-
-### Module Layout
-
-| File | Responsibility |
+ 
+One decoder layer inside `forward_token()`. The names in the boxes are the ones `--profile` reports:
+ 
+```mermaid
+flowchart TD
+    X["x (residual stream)"] --> N1["RMSNorm"]
+    N1 --> QKV["Q, K, V matmuls"]
+    QKV --> QKN["QK-Norm<br/>(per head)"]
+    QKN --> R["RoPE on Q and K"]
+    R --> W["write K, V to cache"]
+    W --> A["GQA attention<br/>over positions 0..pos"]
+    A --> O["output matmul"]
+    O --> ADD1(("+"))
+    X --> ADD1
+    ADD1 --> N2["RMSNorm"]
+    N2 --> GU["gate and up matmuls"]
+    GU --> SW["SwiGLU"]
+    SW --> DN["down matmul"]
+    DN --> ADD2(("+"))
+    ADD1 --> ADD2
+    ADD2 --> Y["x for the next layer"]
+```
+ 
+After the last layer: final RMSNorm, then the LM head matmul gives the logits. That matmul is over the whole vocabulary, so it's one of the biggest single costs per token.
+ 
+## Results
+ 
+I'll fill these in from real runs. Nothing here is estimated.
+ 
+Correctness on Qwen3-0.6B-BF16, prompt "The capital of France is", compared with HuggingFace in FP32:
+ 
+| Metric | Value |
 | --- | --- |
-| `include/infer/mapped_bytes.hpp` | Cross-platform RAII read-only memory-mapped file wrapper (`mmap` on POSIX, `CreateFileMappingA` on Windows) with custom `std::unique_ptr` deleter. |
-| `include/infer/gguf.hpp`, `src/gguf.cpp` | Bounds-checked GGUF v2/v3 binary parser reading little-endian headers, typed metadata KV pairs, alignment padding, and zero-copy `std::span<const std::byte>` tensor slices. |
-| `include/infer/tokenizer.hpp`, `src/tokenizer.cpp` | Byte-level BPE tokenizer matching GPT-2/Qwen3 GGUF vocabularies: Unicode byte bijection (e.g., `0x20` → `Ġ`), longest-first special token matching, rank-ordered pair merging, and ChatML formatting. |
-| `include/infer/model.hpp`, `src/model.cpp` | Qwen3 hyperparameter extraction, tied-embedding handling, and zero-copy `TensorView` mapping across all Transformer blocks. |
-| `include/infer/kv_cache.hpp` | Contiguous `[layer][pos][kv_head][head_dim]` KV cache layout with analytic byte-footprint estimator. |
-| `include/infer/backend.hpp`, `src/backend_scalar.cpp` | Abstract `ComputeBackend` interface + scalar FP32/BF16/F16 reference kernels (`rmsnorm`, `matmul`, split-half `rope`, numerically stable `softmax`, `swiglu`, causal `gqa_attention`). |
-| `include/infer/profiler.hpp` | Allocation-free RAII scoped timer (`std::chrono::steady_clock`) reporting per-operator wall time, percentage share, call count, and average latency. |
-| `include/infer/engine.hpp`, `src/engine.cpp` | Pre-allocated activation scratch buffers (zero heap allocation inside the token loop), prefill/decode orchestration, and greedy / nucleus (`top-p`) sampling. |
-| `src/main.cpp` | CLI supporting generation, GGUF inspection, tokenizer debugging, profiling, and raw FP32 logit dumping. |
-| `tests/test_suite.cpp` | Standalone C++20 unit test suite covering BF16/FP16 bit-casting, math kernels, RoPE norm invariance, GQA masking, BPE round-trips, and an in-memory synthetic Qwen3 GGUF forward pass. |
-| `scripts/verify_pytorch.py` | Computes `KL(P_ref || P_engine)`, max/mean absolute logit error, cosine similarity, and top-1 agreement against HuggingFace/PyTorch. |
-| `scripts/roofline.py` | First-principles Roofline decode model computing arithmetic intensity, hardware ridge point, and memory- vs. compute-bound token/s ceilings. |
-
----
-
-## Key Engineering Design Decisions
-
-1. **Zero-copy weight loading via virtual memory (`mmap`)**  
-   Model weights are mapped directly into the process address space with `MAP_PRIVATE | PROT_READ` (or `FILE_MAP_READ` on Windows). Tensor views store non-owning pointers into the aligned GGUF data region, letting the OS kernel demand-page weights instead of duplicating gigabytes into userspace heap memory.
-
-2. **Exact bit-level BF16/F16 decoding**  
-   BF16 weights are widened to FP32 via a single left shift (`static_cast<uint32_t>(bits) << 16`) and `std::bit_cast<float>`, avoiding branchy software decoding while preserving full exponent range.
-
-3. **Zero heap allocations on the hot inference path**  
-   `InferenceEngine` pre-allocates all activation scratch buffers (`x`, `xb`, `q`, `k`, `v`, `attn_scores`, `gate`, `up`, `h`, `logits`, `top_p_buf`) once at startup. Every `forward_token()` call runs without dynamic memory allocation.
-
-4. **Cache-friendly contiguous KV cache layout**  
-   Keys and values are laid out as `[layer][pos][kv_head][head_dim]`. During single-token autoregressive decode, attention scans positions sequentially within one layer slice, keeping DRAM reads contiguous and minimizing TLB pressure.
-
-5. **Swappable compute backend interface**  
-   All math kernels sit behind `ComputeBackend`, decoupling Transformer orchestration from kernel optimization so future SIMD (AVX2/AVX-512), multithreaded, or quantized (`Q4_0`/`Q8_0`) backends drop in without touching `engine.cpp`.
-
----
-
-## Roofline Performance Intuition
-
-Single-batch autoregressive decode is dominated by streaming model weights from DRAM for every generated token. For a **0.6B-parameter BF16** model (2 bytes/param):
-
+| KL(ref \|\| engine) | TODO |
+| Max abs logit diff | TODO |
+| Top-1 match | TODO |
+ 
+Speed on (CPU model, cores, measured memory bandwidth):
+ 
+| Version | Decode tok/s | Share of roofline ceiling |
+| --- | --- | --- |
+| Scalar (now) | TODO | TODO |
+| Threaded | TODO | TODO |
+| AVX2/FMA | TODO | TODO |
+| Q8_0 | TODO | TODO |
+ 
+Per-operator profile of the scalar build: TODO (paste the `--profile` output).
+ 
+## What it does
+ 
+- Loads weights with mmap, so tensors point straight into the file instead of being copied. The GGUF parser handles v2 and v3 and checks bounds as it reads.
+- Tokenizes with byte-level BPE, using the vocab and merges stored in the GGUF.
+- Runs the Qwen3 forward pass: RMSNorm, QK-Norm on each head, RoPE, grouped-query attention, SwiGLU, and tied embeddings.
+- Keeps the KV cache in one contiguous buffer laid out as `[layer][pos][kv_head][head_dim]`.
+- Samples greedily or with top-p.
+- Reads F32, BF16 and F16 weights.
+- Times each operator and prints a breakdown with `--profile`.
+- Puts all the math behind a `ComputeBackend` interface, so I can swap in faster kernels without touching the engine.
+- Allocates its activation buffers once at startup, so `forward_token()` doesn't allocate.
+ 
+## Why decode is limited by memory
+ 
+When you generate one token at a time, the whole model has to be read from RAM for every token, and each weight is used for roughly one multiply-add. That is about 1 FLOP per byte for BF16, which is far less work per byte than a CPU can do. So tokens per second is capped by memory bandwidth, not by compute.
+ 
+`scripts/roofline.py` turns that into a ceiling. These numbers are only an example, so use your own machine's:
+ 
 ```bash
 python3 scripts/roofline.py --params-b 0.6 --bytes-per-param 2 --mem-bw-gbs 50 --peak-gflops 120
+# memory ceiling: 41.67 tok/s
 ```
-
-```text
-Weight footprint:      1.20 GB
-FLOPs per decode step: 1.20 GFLOPs (batch=1)
-Arithmetic intensity:  1.00 FLOP/byte
-Hardware ridge point:  2.40 FLOP/byte
-Regime:                MEMORY-BOUND
-Memory ceiling:        41.67 tok/s
-Compute ceiling:       100.00 tok/s
-Attainable ceiling:    41.67 tok/s
-```
-
-Because arithmetic intensity (~1 FLOP/byte) sits well below a typical CPU ridge point, decode speed is gated by **memory bandwidth** rather than peak FLOPs — motivating quantization (`Q8_0` / `Q4_0`) and multi-threaded weight streaming in future iterations.
-
----
-
-## Build
-
-Requires a **C++20** compiler (`g++ >= 11`, `clang++ >= 13`, or MSVC 2022) and either **CMake >= 3.20** or **GNU Make**.
-
-### Linux / macOS (CMake)
-
+ 
+That is the reason for the order of the roadmap. Threads come first, to use all the memory bandwidth. Quantization comes after, to read fewer bytes per token.
+ 
+## Building and running
+ 
+You need a C++20 compiler (g++ 11+, clang 13+ or MSVC 2022) and either CMake 3.20+ or GNU Make.
+ 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+# or just: make -j
 ```
-
-### Windows (PowerShell + MinGW/WinLibs + Ninja)
-
-```powershell
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-### GNU Make (no CMake required)
-
+ 
+Download a Qwen3 GGUF in F32, BF16 or F16, then:
+ 
 ```bash
-make -j
+# model info and KV cache size
+./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf --inspect --max-seq-len 2048
+ 
+# generate text with a profile
+./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf \
+  --prompt "The capital of France is" --max-tokens 32 --temp 0.0 --profile
+ 
+# see how a prompt gets tokenized
+./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf --tokenize-only --prompt "Hello world"
+```
+ 
+### Checking against PyTorch
+ 
+```bash
+./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf \
+  --prompt "The capital of France is" --max-tokens 1 --dump-logits logits_cpp.bin
+ 
+python3 scripts/verify_pytorch.py --model Qwen/Qwen3-0.6B \
+  --prompt "The capital of France is" --logits logits_cpp.bin
+```
+ 
+This needs `torch`, `transformers` and `numpy`. It reports KL divergence, max and mean logit error, cosine similarity and whether the top token matches.
+ 
+### Tests
+ 
+The unit tests don't need a model. One of them builds a tiny Qwen3 GGUF in memory and runs a full forward pass. The others cover BF16/F16 conversion, the math kernels, RoPE, attention masking and tokenizer round-trips.
+ 
+```bash
 make test
 ```
-
----
-
-## Usage
-
-### Inspect a GGUF Model & KV Cache Footprint
-
-```bash
-./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf --inspect --max-seq-len 2048
-```
-
-### Debug Tokenization
-
-```bash
-./build/cpuinfer --model models/Qwen3-0.6B-BF16.gguf --tokenize-only --prompt "The capital of France is"
-```
-
-### Generate Text with Per-Operator Profiling
-
-```bash
-./build/cpuinfer \
-  --model models/Qwen3-0.6B-BF16.gguf \
-  --prompt "The capital of France is" \
-  --max-tokens 32 \
-  --temp 0.0 \
-  --profile
-```
-
-### Verify Against PyTorch (KL Divergence)
-
-```bash
-./build/cpuinfer \
-  --model models/Qwen3-0.6B-BF16.gguf \
-  --prompt "The capital of France is" \
-  --max-tokens 1 \
-  --dump-logits logits_cpp.bin
-
-python3 scripts/verify_pytorch.py \
-  --model Qwen/Qwen3-0.6B \
-  --prompt "The capital of France is" \
-  --logits logits_cpp.bin
-```
-
----
-
+ 
+## What's missing
+ 
+- It's slow. Everything is scalar and single-threaded, and BF16 is converted one element at a time.
+- Prefill feeds the prompt one token at a time. There's no batched version yet.
+- The tokenizer's pre-splitting is something I wrote by hand, not Qwen's real regex. It matches on simple prompts but can differ from HuggingFace on contractions, odd punctuation and some unicode. The PyTorch check uses my token IDs, so stick to simple prompts or compare the IDs first.
+- Quantized GGUF files (Q4, Q8) are rejected.
+- With temperature above 0, sampling sorts the whole vocabulary on every step.
+- I've only tested it on Qwen3-0.6B.
+ 
 ## Roadmap
-
-- [ ] AVX2 / FMA vectorized `matmul` and `rmsnorm` backend (`backend_avx2.cpp`)
-- [ ] Multithreaded row-parallel matmul via `std::jthread` worker pool
-- [ ] Block-quantized `Q8_0` and `Q4_0` dot-product kernels to reduce DRAM traffic by 2–4×
-- [ ] Batched prefill (matrix-matrix GEMM) to push prefill into the compute-bound regime
-- [ ] Paged / sliding-window KV cache for long-context serving
-
----
-
-## Tests
-
-The standalone test binary requires **no model download**:
-
-```bash
-./build/test_suite
+ 
+In the order I plan to do them, measuring after each one:
+ 
+1. Multithreaded matmul, to saturate memory bandwidth
+2. AVX2/FMA kernels for matmul and RMSNorm
+3. Q8_0 weights, to halve the bytes read per token
+4. Batched prefill
+5. The exact Qwen pre-tokenizer regex
+6. Partial sort for top-p
+ 
+## Layout
+ 
 ```
-
-```text
-Running qwen3-cpu-infer unit test suite...
-[PASS] bf16_fp16_conversion
-[PASS] rmsnorm_softmax_swiglu
-[PASS] matmul_f32_and_bf16
-[PASS] rope_norm_preservation
-[PASS] gqa_attention
-[PASS] bpe_tokenizer_roundtrip
-[PASS] synthetic_gguf_end_to_end
-
-All 7 test suites passed.
+include/infer/   headers
+src/             implementation and the CLI (main.cpp)
+tests/           unit tests
+scripts/         verify_pytorch.py, roofline.py
 ```
-
----
-
-## Acknowledgments
-
-Built from first principles as a systems-engineering implementation inspired by Part 1 of Rivaan Ranawat's [*Inference Engineering* series (`cpuinfer`)](https://www.youtube.com/watch?v=ASsL_czEuLA). This repository is an independent clean-room C++20 implementation adding a cross-platform RAII `mmap` layer, contiguous KV caching, an allocation-free per-operator profiler, a Roofline model analyzer, PyTorch KL-divergence tooling, and an automated unit test suite.
-
+ 
 ## License
-
-MIT — see [LICENSE](LICENSE).
+ 
+MIT. See [LICENSE](LICENSE).
+ 
