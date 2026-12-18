@@ -48,29 +48,6 @@ flowchart TD
  
 After the last layer: final RMSNorm, then the LM head matmul gives the logits. That matmul is over the whole vocabulary, so it's one of the biggest single costs per token.
  
-## Results
- 
-I'll fill these in from real runs. Nothing here is estimated.
- 
-Correctness on Qwen3-0.6B-BF16, prompt "The capital of France is", compared with HuggingFace in FP32:
- 
-| Metric | Value |
-| --- | --- |
-| KL(ref \|\| engine) | TODO |
-| Max abs logit diff | TODO |
-| Top-1 match | TODO |
- 
-Speed on (CPU model, cores, measured memory bandwidth):
- 
-| Version | Decode tok/s | Share of roofline ceiling |
-| --- | --- | --- |
-| Scalar (now) | TODO | TODO |
-| Threaded | TODO | TODO |
-| AVX2/FMA | TODO | TODO |
-| Q8_0 | TODO | TODO |
- 
-Per-operator profile of the scalar build: TODO (paste the `--profile` output).
- 
 ## What it does
  
 - Loads weights with mmap, so tensors point straight into the file instead of being copied. The GGUF parser handles v2 and v3 and checks bounds as it reads.
